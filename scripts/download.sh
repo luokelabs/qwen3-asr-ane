@@ -1,5 +1,5 @@
 #!/bin/bash
-# Download the converted ANE model (~2.1 GB) into ./models.
+# Download the converted ANE model (~1.9 GB) into ./models.
 #   scripts/download.sh [--src]
 #     --src   also the source checkpoint mlx-community/Qwen3-ASR-1.7B-8bit (~2.5 GB): needed to rebuild the model
 #             (scripts/build.sh) and for the GPU baseline

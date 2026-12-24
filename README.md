@@ -60,13 +60,10 @@ the same model files on macOS and iOS, with Core AI called directly.
 
 ## Quick start
 
-> The weights on Hugging Face are still the first release (Core ML encoder), which this code does not load. Until the new files are
-> uploaded, build the model with `scripts/build.sh`.
-
 ```bash
 git clone https://github.com/luokelabs/qwen3-asr-ane && cd qwen3-asr-ane
 scripts/setup.sh                 # venv, ANEMLL Forge at the tested commit, Swift bridge
-scripts/download.sh              # ANE model (~2.1 GB) into ./models
+scripts/download.sh              # ANE model (~1.9 GB) into ./models
 .venv/bin/python transcribe.py models/Qwen3-ASR-1.7B-CoreAI-ANE meeting.m4a
 .venv/bin/python transcribe.py models/Qwen3-ASR-1.7B-CoreAI-ANE meeting.m4a --stream     # 1 s at a time, with drafts
 ```

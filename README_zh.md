@@ -56,12 +56,10 @@ macOS 和 iOS 用同一份模型文件，直接调用 Core AI。
 
 ## 快速开始
 
-> Hugging Face 上目前还是第一版权重（Core ML 编码器），现在的代码加载不了。新文件上传之前，请用 `scripts/build.sh` 自己构建。
-
 ```bash
 git clone https://github.com/luokelabs/qwen3-asr-ane && cd qwen3-asr-ane
 scripts/setup.sh                 # 虚拟环境、固定版本的 ANEMLL Forge、Swift 桥
-scripts/download.sh              # ANE 模型（约 2.1 GB）下到 ./models
+scripts/download.sh              # ANE 模型（约 1.9 GB）下到 ./models
 .venv/bin/python transcribe.py models/Qwen3-ASR-1.7B-CoreAI-ANE meeting.m4a
 .venv/bin/python transcribe.py models/Qwen3-ASR-1.7B-CoreAI-ANE meeting.m4a --stream     # 逐秒，带草稿
 ```
