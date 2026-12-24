@@ -1,6 +1,5 @@
 # tested on macOS 27.0.1 (26A434), Python 3.13, Mac mini M6 32 GB
 # runtime (asr_ane.py, transcribe.py)
-coremltools==9.0
 numpy==2.3.5
 transformers==5.12.1
 tokenizers==0.22.2
