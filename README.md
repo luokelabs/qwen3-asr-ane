@@ -1,7 +1,7 @@
 # Qwen3-ASR-1.7B on the Apple Neural Engine
 
 Run all of **Qwen3-ASR-1.7B** (audio encoder and text decoder) on the **Apple Neural Engine (ANE)** of a Mac or an
-iPhone: a Core ML encoder plus a Core AI decoder with a host-owned KV cache, 4-bit weights with `down_proj` kept in INT8,
+iPhone: encoder and decoder both in Core AI, a host-owned KV cache, 4-bit decoder weights with `k_proj` and `down_proj` in INT8,
 and the previous partial transcript verified as a draft. On a Mac mini (M6) streaming dictation is about 1.8× faster than
 the GPU at matched accuracy, uses 56–63% less energy and about 2.1 GB of memory.
 
@@ -28,6 +28,9 @@ Swift runtime for Mac and iPhone: [roundtable-demo](https://github.com/luokelabs
 | App CPU | **0.05 cores** | 0.40 cores |
 | Screen locked (background audio) | **keeps running, 21/21 exact** | terminated by iOS after ~15 s |
 
+The tables were measured with the first release (fp16 encoder, `k_proj` at 4 bits). The current build gives 95.40% on the same
+300 recordings; its latency and energy on the Mac were not measured again ([docs/results.md](docs/results.md)).
+
 ¹ Measured with the INT8 decoder and the Python runtime; the 4-bit build (this release) gives 70 / 131 ms p50 / p90 over all
 300 items. Details, methods and caveats: [docs/results.md](docs/results.md).
 
@@ -37,38 +40,39 @@ Swift runtime for Mac and iPhone: [roundtable-demo](https://github.com/luokelabs
   assembly, the Core AI decoder over the [ANEMLL Forge](https://github.com/Anemll/anemll-forge) Swift bridge (IOSurface
   buffers bound once, host-owned KV history, prefix reuse between requests, draft verification up to 63 tokens per call).
 - `transcribe.py`: transcribe files from the command line, or replay one as a streaming dictation (`--stream`).
-- `export/encoder.py`, `export/decoder.py`: the model rewrites for the ANE and the Core ML / Core AI export.
+- `export/encoder.py`, `export/decoder.py`: the model rewrites for the ANE and the Core AI export.
 - `quant/`: synthetic calibration audio, GPTQ Hessians, 4-bit LUT quantization, a CPU simulator to compare variants.
 - `eval/`: streaming dictation and feature tests on [luoke-bench](https://github.com/luokelabs/luoke-bench), the MLX GPU
   baseline with the same draft verification, summaries.
 - `scripts/`: setup, download, the full rebuild (`build.sh`), a memory watchdog for heavy jobs.
 
 For an app, use the Swift port in [roundtable-demo](https://github.com/luokelabs/roundtable-demo) (`Kit/Sources/RoundtableKit`):
-the same model files on macOS and iOS, with Core ML and Core AI called directly.
+the same model files on macOS and iOS, with Core AI called directly.
 
 ## Requirements
 
 - Apple silicon Mac with macOS 27 (Core AI). The model needs about 2.1 GB of memory; measured on 32 GB. iPhone: A17 Pro or
   newer with iOS 27 (through the Swift runtime).
-- Xcode 27 command line tools (`swiftc`, `coremlcompiler`), Python 3.13 (`brew install python@3.13`, or have
+- Xcode 27 command line tools (`swiftc`), Python 3.13 (`brew install python@3.13`, or have
   [uv](https://docs.astral.sh/uv/) installed and `setup.sh` fetches it).
 - ~2.1 GB for the model, a few GB for the Core AI compile cache. Keep 15+ GB of disk free: when the disk runs low, macOS
-  evicts compiled programs and loading fails with `nilError` (run `fix_cache.py <model>/cai_q4m`).
+  evicts compiled programs and loading fails with `nilError` (run `fix_cache.py <model> <model>/cai_q4m`).
 
 ## Quick start
 
 ```bash
 git clone https://github.com/luokelabs/qwen3-asr-ane && cd qwen3-asr-ane
 scripts/setup.sh                 # venv, ANEMLL Forge at the tested commit, Swift bridge
-scripts/download.sh              # ANE model (~2.1 GB) into ./models
+scripts/download.sh              # ANE model (~1.9 GB) into ./models
 .venv/bin/python transcribe.py models/Qwen3-ASR-1.7B-CoreAI-ANE meeting.m4a
 .venv/bin/python transcribe.py models/Qwen3-ASR-1.7B-CoreAI-ANE meeting.m4a --stream     # 1 s at a time, with drafts
 ```
 
-The first load compiles the decoder for the ANE (about a minute, once per macOS build). Later loads take under a second.
+The first load compiles the model for the ANE (about a minute, once per macOS build). Later loads take under a second.
 Also checked on a MacBook Pro M3 Pro (36 GB, macOS 27.0.1): a 23.5 s Chinese recording transcribes correctly in 2.2 s in one
 pass and in 214 ms for the final request when streamed (`--stream`, 181–316 ms per 1 s step); first run 37 s including the compile.
-`--language auto` lets the model detect the language; `--context "names, terms"` biases it towards given words.
+`--language auto` lets the model detect the language; `--context "names, terms"` biases it towards given words. With both, the
+model may take speech for silence (`language None`), so the runtime does not allow that answer then.
 
 From Python:
 
@@ -89,9 +93,12 @@ Benchmark like the tables above (`scripts/setup.sh --gpu --bench` and `scripts/d
 
 ## How it works
 
-- **Encoder on the ANE in Core ML.** One 8 s window per call (`mel [1,128,800]` → 104 tokens) with an additive key mask,
+- **Encoder on the ANE in Core AI.** One 8 s window per call (`mel [1,128,800]` → 104 tokens) with an additive key mask,
   so short windows give the same result as the original model. The ANE's GELU loses ~20% over 24 layers; the sigmoid form
-  `x·σ(1.5957691·(x + 0.044715x³))` brings it to 2.1%, the same as fp16 on the CPU. Kept in fp16 (0.6 GB).
+  `x·σ(1.5957691·(x + 0.044715x³))` brings it down to the fp16 level. With 1×1
+  convolutions and a max-scaled LayerNorm the whole encoder is 1.5% off fp32. Kept in fp16 (0.6 GB); a 4 / 6 / 8-bit version (0.23 GB)
+  goes with this decoder, see [docs/quantization.md](docs/quantization.md). An app update does
+  not trigger a new compile, as it did with the earlier Core ML encoder.
 - **Decoder on the ANE in Core AI, host-owned KV.** 28 layers in 4 chunks of 7 (a ~1.1 GB program does not load), plus the
   LM head in 4 parts. Each call reads the KV history as inputs and returns only its new rows, which the host writes into
   the history. Decode takes 13.5 ms/token (GPU: 13.3), where a Core ML stateful decoder took 21.5 (63 at KV 2048).
@@ -99,9 +106,10 @@ Benchmark like the tables above (`scripts/setup.sh --gpu --bench` and `scripts/d
   decode and draft verification, saving 0.65 GB and allowing 63 draft tokens per call.
 - **Qwen3's massive activations.** Residuals reach ~10⁴ from layer 2: RMSNorm divides by `max|x|` first, and `down_proj`
   inputs are scaled by 1/128 (outputs ×128) so INT8 matmuls do not overflow fp16. No speed cost.
-- **4-bit with `down_proj` in INT8.** One 16-entry LUT per 8 output rows, GPTQ on 128 synthetic Chinese sentences (macOS
-  voices, outside any test set). All-4-bit lost 3 points on code-switched speech; keeping `down_proj` (the matrix that
-  receives the massive activations) at per-channel INT8 recovers it. Decoder 4 × 221 MB.
+- **4-bit with `k_proj` and `down_proj` in INT8.** One 16-entry LUT per 8 output rows, GPTQ on 256 synthetic sentences (Chinese,
+  English, mixed; macOS voices, outside any test set). All-4-bit lost 3 points on code-switched speech; keeping `down_proj` (the matrix that
+  receives the massive activations) at per-channel INT8 recovers it. With `k_proj` at 4 bits, a hot-word
+  list plus automatic language could make the model answer "no speech". Decoder 4 × 228 MB.
 - **Streaming reuse.** A dictation resends all audio every second. Finished 8 s windows reuse their encoder output, prompt
   rows equal to the previous request's skip prefill (their KV is still in the history), and the previous text is verified
   as a draft. Output is identical with and without reuse.
@@ -120,7 +128,7 @@ More in [docs/engineering_notes.md](docs/engineering_notes.md) and [docs/quantiz
 ## Reproducing the weights
 
 `scripts/build.sh` runs the whole chain from [mlx-community/Qwen3-ASR-1.7B-8bit](https://huggingface.co/mlx-community/Qwen3-ASR-1.7B-8bit)
-(`scripts/download.sh --src`): encoder export, calibration audio with the macOS Chinese voices, Hessians, GPTQ, decoder
+(`scripts/download.sh --src`): encoder export, calibration audio with the macOS voices, Hessians, GPTQ, decoder
 export, release layout. Not timed end to end. See [docs/quantization.md](docs/quantization.md).
 
 ## License and credits

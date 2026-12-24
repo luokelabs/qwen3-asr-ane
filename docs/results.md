@@ -56,13 +56,18 @@ dictations from 41 to 19 ms of encoder time and from 241 / 536 to 155 / 365 ms f
 | INT8, 3 entries, embeddings in RAM | 336 MB | 3.8 GB | 98.77 | 92.38 | 92.33 | 95.46 | — |
 | INT8, one p64 entry, mmap embeddings | 336 MB | 2.7 GB | 98.77 | 92.45 | 92.20 | 95.46 | 68 / 144 ms |
 | All 4-bit (per-8-row GPTQ) | 168 MB | 1.9 GB | 98.22 | 91.87 | 89.39 | 94.52 | 67 / 239 ms |
-| **4-bit + `down_proj` INT8 (released `cai_q4m`)** | **221 MB** | **2.1 GB** | **98.82** | **92.38** | **91.56** | **95.35** | **70 / 131 ms** |
+| **4-bit + `down_proj` INT8 (first release)** | **221 MB** | **2.1 GB** | **98.82** | **92.38** | **91.56** | **95.35** | **70 / 131 ms** |
 | same, mixed zh/en calibration | 221 MB | 2.1 GB | 98.63 | 91.61 | 91.94 | 95.07 | 62 / 120 ms |
 
 Total memory = process + wired ANE programs. The 151,936 × 2048 fp16 embedding table (0.59 GB) is memory-mapped and costs
 almost nothing resident. In the second row the latency and AISHELL / ASCEND come from a run with an 8-bit LUT encoder; CV is
 with the fp16 encoder again. Synthetic mixed-language calibration looked better in simulation but did not carry over to
-real recordings, so the release uses Chinese calibration.
+real recordings, so the first release used Chinese calibration.
+
+The current decoder (`k8mx`: mixed calibration, `k_proj` at INT8 too) with the 4 / 6 / 8-bit encoder, both in Core AI, measured
+later on the same M6: 95.40% on the 300 items, no None and no lost digit on 78 digit clips with a dictionary, 1,304 MB of ANE
+memory with the Core ML form of that encoder (the first release: 1,659 MB). Latency and energy above were not measured again
+with it. iPhone numbers: [quantization.md](quantization.md).
 
 ## iPhone 17 Pro Max
 

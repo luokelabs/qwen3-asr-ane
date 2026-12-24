@@ -1,7 +1,7 @@
 # Qwen3-ASR-1.7B 跑在 Apple 神经网络引擎上
 
-把 **Qwen3-ASR-1.7B** 的音频编码器和文字解码器整个放到 Mac 或 iPhone 的 **ANE** 上运行：编码器用 Core ML，
-解码器用 Core AI、KV 缓存由主机管理；权重 4 位，只有 `down_proj` 保留 INT8；上一版识别结果当草稿一次验证。
+把 **Qwen3-ASR-1.7B** 的音频编码器和文字解码器整个放到 Mac 或 iPhone 的 **ANE** 上运行：编码器和解码器都用 Core AI，
+KV 缓存由主机管理；解码器权重 4 位，`k_proj` 和 `down_proj` 保留 INT8；上一版识别结果当草稿一次验证。
 在 Mac mini（M6）上做流式听写，准确率和 GPU 持平，速度约快 1.8 倍，耗电少 56–63%，内存约 2.1 GB。
 
 > 螺壳实验室的研究性发布：验证语音识别能否全程跑在 ANE 上，还没有用在螺壳产品里，不保证支持和更新。
@@ -26,6 +26,9 @@ Mac 和 iPhone 的 Swift 实现：[roundtable-demo](https://github.com/luokelabs
 | App 占用 CPU | **0.05 核** | 0.40 核 |
 | 锁屏（后台音频保活） | **继续运行，21/21 一致** | 约 15 秒后被 iOS 结束 |
 
+两张表是用第一版测的（fp16 编码器，`k_proj` 4 位）。现在这版在同样 300 条录音上是 95.40%，Mac 上的延迟和耗电没有重测
+（[docs/results.md](docs/results.md)）。
+
 ¹ 用 INT8 解码器和 Python 运行时测的；本次发布的 4 位版本在全部 300 条上终稿中位数 / p90 为 70 / 131 ms。
 细节、方法和注意事项见 [docs/results.md](docs/results.md)。
 
@@ -35,28 +38,28 @@ Mac 和 iPhone 的 Swift 实现：[roundtable-demo](https://github.com/luokelabs
   [ANEMLL Forge](https://github.com/Anemll/anemll-forge) 的 Swift 桥运行（IOSurface 缓冲只绑定一次、KV 历史在主机、
   请求之间复用相同前缀、一次最多验证 63 个草稿 token）。
 - `transcribe.py`：命令行转写文件，`--stream` 按听写的方式逐秒重放。
-- `export/encoder.py`、`export/decoder.py`：为 ANE 改写的模型和 Core ML / Core AI 导出。
+- `export/encoder.py`、`export/decoder.py`：为 ANE 改写的模型和 Core AI 导出。
 - `quant/`：合成校准语音、GPTQ 的 Hessian、4 位 LUT 量化、比较各种方案的 CPU 模拟。
 - `eval/`：在 [luoke-bench](https://github.com/luokelabs/luoke-bench) 上做流式听写和功能测试，带同样草稿验证的 MLX GPU 对照，汇总。
 - `scripts/`：安装、下载、完整重建（`build.sh`）、重任务的内存看门狗。
 
 做 App 请用 [roundtable-demo](https://github.com/luokelabs/roundtable-demo) 里的 Swift 版（`Kit/Sources/RoundtableKit`）：
-macOS 和 iOS 用同一份模型文件，直接调用 Core ML 和 Core AI。
+macOS 和 iOS 用同一份模型文件，直接调用 Core AI。
 
 ## 环境要求
 
 - Apple 芯片的 Mac，macOS 27（Core AI）。模型约占 2.1 GB 内存，测试机是 32 GB。iPhone：A17 Pro 或更新、iOS 27（通过 Swift 版）。
-- Xcode 27 命令行工具（`swiftc`、`coremlcompiler`），Python 3.13（`brew install python@3.13`，或装好
+- Xcode 27 命令行工具（`swiftc`），Python 3.13（`brew install python@3.13`，或装好
   [uv](https://docs.astral.sh/uv/) 让 `setup.sh` 自己取）。
 - 模型约 2.1 GB，Core AI 编译缓存几 GB。请保持 15 GB 以上空闲磁盘：磁盘不够时 macOS 会清掉已编译的程序，
-  加载报 `nilError`（运行 `fix_cache.py <模型目录>/cai_q4m`）。
+  加载报 `nilError`（运行 `fix_cache.py <模型目录> <模型目录>/cai_q4m`）。
 
 ## 快速开始
 
 ```bash
 git clone https://github.com/luokelabs/qwen3-asr-ane && cd qwen3-asr-ane
 scripts/setup.sh                 # 虚拟环境、固定版本的 ANEMLL Forge、Swift 桥
-scripts/download.sh              # ANE 模型（约 2.1 GB）下到 ./models
+scripts/download.sh              # ANE 模型（约 1.9 GB）下到 ./models
 .venv/bin/python transcribe.py models/Qwen3-ASR-1.7B-CoreAI-ANE meeting.m4a
 .venv/bin/python transcribe.py models/Qwen3-ASR-1.7B-CoreAI-ANE meeting.m4a --stream     # 逐秒，带草稿
 ```
@@ -85,8 +88,9 @@ print(r["text"], r["ms"])
 
 ## 原理
 
-- **编码器：Core ML 跑在 ANE 上。** 每次一个 8 秒窗口（`mel [1,128,800]` → 104 个 token），加一个键掩码，短窗口的结果和原模型一致。
-  ANE 自带的 GELU 经过 24 层误差到 20%，换成 `x·σ(1.5957691·(x + 0.044715x³))` 后降到 2.1%，和 CPU fp16 一样。保持 fp16（0.6 GB）。
+- **编码器：Core AI 跑在 ANE 上。** 每次一个 8 秒窗口（`mel [1,128,800]` → 104 个 token），加一个键掩码，短窗口的结果和原模型一致。
+  ANE 自带的 GELU 经过 24 层误差到 20%，换成 `x·σ(1.5957691·(x + 0.044715x³))` 后降到 fp16 的水平。
+  全部用 1×1 卷积、LayerNorm 先除以最大值，整个编码器和 fp32 只差 1.5%。保持 fp16（0.6 GB）；另有 4 / 6 / 8 位混合版（0.23 GB），要和现在这版解码器一起用，见 [docs/quantization.md](docs/quantization.md)。覆盖安装 App 后不用重新编译，之前的 Core ML 版每次都要。
 - **解码器：Core AI 跑在 ANE 上，KV 在主机。** 28 层分 4 块、每块 7 层（约 1.1 GB 的程序加载不了），输出头分 4 份。
   每次调用把 KV 历史当输入读、只输出新算的几行，由主机写回历史。解码 13.5 ms/token（GPU 13.3），
   Core ML 有状态解码器要 21.5（KV 2048 时 63）。
@@ -94,8 +98,9 @@ print(r["text"], r["ms"])
   省 0.65 GB，一次最多验证 63 个草稿 token。
 - **Qwen3 的超大激活值。** 从第 2 层起残差到 1 万左右：RMSNorm 先除以 `max|x|`，`down_proj` 输入乘 1/128、输出乘 128，
   INT8 矩阵乘就不会溢出 fp16。不影响速度。
-- **4 位，`down_proj` 保留 INT8。** 每 8 行输出共用一张 16 项的表，用 128 句合成中文语音（macOS 自带语音，和任何测试集无关）做 GPTQ。
-  全部 4 位时中英混说掉 3 个点；只把 `down_proj`（接收超大激活值的那个矩阵）留在按通道 INT8 就补回来了。解码器每块 221 MB。
+- **4 位，`k_proj` 和 `down_proj` 保留 INT8。** 每 8 行输出共用一张 16 项的表，用 256 句合成语音（中文、英文、中英混说；macOS 自带语音，和任何测试集无关）做 GPTQ。
+  全部 4 位时中英混说掉 3 个点；只把 `down_proj`（接收超大激活值的那个矩阵）留在按通道 INT8 就补回来了。
+  `k_proj` 用 4 位时，带热词又自动识别语言，模型可能误判成没人说话。解码器每块 228 MB。
 - **流式复用。** 听写每秒把全部音频重发一次。已经满的 8 秒窗口直接用缓存的编码结果，和上次相同的提示词行跳过预填
   （它们的 KV 还在历史里），上一版文字当草稿验证。复用前后输出完全一样。
 

@@ -1,108 +1,142 @@
-"""Qwen3-ASR-1.7B audio encoder -> Core ML (FP16) for the ANE: one 8 s window (8 x 100 mel frames -> 104 tokens).
+"""Qwen3-ASR-1.7B audio encoder -> Core AI (.aimodel, fp16 or palettized) for the ANE: one 8 s window (8 x 100 mel frames -> 104 tokens).
 
-    export/encoder.py <source model dir> <out prefix> [mel.npy]      -> <out>.mlpackage, <out>.json (cosine vs torch fp32)
+    export/encoder.py <source model dir> <out.aimodel> [mel.npy]      also prints the error vs torch fp32 and the ANE time
+    env QUANT=<weights.npz>    use these already quantized matrices (4 / 6 / 8 bits, from quant/unpack_encoder.py) and store
+                               them exactly as LUTs: 229 MB instead of 635. Released together with the k8mx decoder only.
 
-Inputs mel [1, 128, 800] (log-mel, zero-padded like mlx-audio pads the last chunk) and an additive key mask km [1, 1, 1, 104]
-(0 for valid tokens, -30000 for padding) so windows shorter than 8 s give the same result as the original model.
-Output emb [1, 104, 2048]. Compile the package for distribution with `xcrun coremlcompiler compile <out>.mlpackage <dir>`.
+Function `main`: inputs mel [1, 128, 800] (log-mel, zero-padded like mlx-audio pads the last chunk) and an additive key mask
+km [1, 1, 1, 104] (0 for valid tokens, -30000 for padding), so windows shorter than 8 s give the same result as the original
+model; output emb [1, 104, 2048].
 
-GELU: the ANE's erf/tanh GELU has ~4% error per op, ~20% over the 24 layers. The default here is the sigmoid form
-x * sigmoid(1.5957691 * (x + 0.044715 x^3)) (2.1% over the encoder, same as CPU fp16). env GELU=erf|tanh|sig|sig2 to compare.
-LN_S=<s> divides LayerNorm inputs by s (scale invariant) if activations ever overflow fp16; 1 is enough for this model.
+Layout (1, D, 1, T) with 1x1 convolutions, like the decoder. Two rewrites keep fp16 accurate on the ANE:
+  GELU       the ANE's erf/tanh GELU is ~4% off per op, ~20% over the 24 layers. x * sigmoid(1.5957691 (x + 0.044715 x^3)),
+             with the sigmoid's argument clamped to |x| <= 6 so the cube and the exponential stay in range.
+  LayerNorm  divided by max|x| first, so x*x stays in range. Write it as amax + 1e-3: with amax.clamp_min(1e-3) the offline
+             ANE compile (xcrun coreai-build) produces no ANE program and still exits 0.
 """
-import sys, json, math, time, os, numpy as np, torch, torch.nn as nn, torch.nn.functional as F
+import json, math, os, re, shutil, sys, time
+from pathlib import Path
+import numpy as np, torch, torch.nn as nn, torch.nn.functional as F
 from safetensors.torch import load_file
-import coremltools as ct
 
-_G = os.environ.get("GELU", "sig")
-_gelu0 = F.gelu
-
-
-def _gelu(x):
-    if _G == "tanh": return _gelu0(x, approximate="tanh")
-    if _G == "sig": return x * torch.sigmoid(1.5957691216057308 * (x + 0.044715 * x * x * x))
-    if _G == "sig2": return x * torch.sigmoid(1.702 * x)
-    return _gelu0(x)
-
-
-F.gelu = _gelu
-md, out = sys.argv[1], sys.argv[2]
+md, out = sys.argv[1], Path(sys.argv[2])
 cfg = json.load(open(f"{md}/config.json"))["thinker_config"]["audio_config"]
-D, H, FF, L, C = cfg["d_model"], cfg["encoder_attention_heads"], cfg["encoder_ffn_dim"], cfg["encoder_layers"], cfg["downsample_hidden_size"]
-OUT = cfg["output_dim"]; NCH = 8; TOK = 13
+D, H, L = cfg["d_model"], cfg["encoder_attention_heads"], cfg["encoder_layers"]
+HD, NCH, TOK = D // H, 8, 13          # 8 blocks of 1 s, 13 tokens each
+T = NCH * TOK
 W = {}
 for f in sorted(os.listdir(md)):
     if f.endswith(".safetensors"):
         W.update({k[len("audio_tower."):]: v.float() for k, v in load_file(f"{md}/{f}").items() if k.startswith("audio_tower.")})
-LN_S = float(os.environ.get("LN_S", "1"))
+EXACT = False                         # True: the original erf GELU, for the fp32 reference
 
 
-class SLN(nn.LayerNorm):   # LayerNorm is scale invariant: normalise x/LN_S so x^2 stays inside fp16 on the ANE
+def gelu(x):
+    if EXACT: return F.gelu(x)
+    c = x.clamp(-6, 6); return x / (1 + torch.exp(-c * (1.5957691 + 0.0713242 * c * c)))
+
+
+def conv(name, w, **kw):
+    m = nn.Conv2d(w.shape[1], w.shape[0], w.shape[-1], bias=name + ".bias" in W, **kw); m.weight = nn.Parameter(w, False)
+    if m.bias is not None: m.bias = nn.Parameter(W[name + ".bias"], False)
+    return m
+
+
+def lin(name): return conv(name, W[name + ".weight"][:, :, None, None])
+def down(name): return conv(name, W[name + ".weight"].permute(0, 3, 1, 2).contiguous(), stride=2, padding=1)     # MLX stores OHWI
+
+
+class Norm(nn.Module):
+    def __init__(s, name):
+        super().__init__(); s.register_buffer("w", W[name + ".weight"].view(1, -1, 1, 1)); s.register_buffer("b", W[name + ".bias"].view(1, -1, 1, 1))
+
     def forward(s, x):
-        return F.layer_norm(x * (1.0 / LN_S), s.normalized_shape, s.weight, s.bias, s.eps / (LN_S * LN_S))
+        x = x - x.mean(1, keepdim=True); x = x / (x.abs().amax(1, keepdim=True) + 1e-3)
+        return x * torch.rsqrt((x * x).mean(1, keepdim=True)) * s.w + s.b
 
 
 class Layer(nn.Module):
-    def __init__(s):
-        super().__init__(); s.ln1 = SLN(D); s.ln2 = SLN(D)
-        s.q, s.k, s.v, s.o = (nn.Linear(D, D) for _ in range(4)); s.fc1 = nn.Linear(D, FF); s.fc2 = nn.Linear(FF, D)
+    def __init__(s, i):
+        super().__init__(); p = f"layers.{i}."; s.n1, s.n2 = Norm(p + "self_attn_layer_norm"), Norm(p + "final_layer_norm")
+        s.q, s.k, s.v, s.o = (lin(p + "self_attn." + n) for n in ("q_proj", "k_proj", "v_proj", "out_proj")); s.fc1, s.fc2 = lin(p + "fc1"), lin(p + "fc2")
 
     def forward(s, x, km):
-        h = s.ln1(x); B, T, _ = h.shape; hd = D // H
-        q = (s.q(h) * hd ** -0.5).view(B, T, H, hd).transpose(1, 2); k = s.k(h).view(B, T, H, hd).transpose(1, 2); v = s.v(h).view(B, T, H, hd).transpose(1, 2)
-        a = torch.softmax(q @ k.transpose(-1, -2) + km, -1) @ v
-        x = x + s.o(a.transpose(1, 2).reshape(B, T, D))
-        return x + s.fc2(F.gelu(s.fc1(s.ln2(x))))
+        h = s.n1(x); q, k, v = (f(h).reshape(H, HD, T).permute(0, 2, 1) for f in (s.q, s.k, s.v))
+        a = torch.softmax((q * HD ** -0.5) @ k.transpose(1, 2) + km.reshape(1, 1, T), -1) @ v
+        x = x + s.o(a.permute(0, 2, 1).reshape(1, D, 1, T))
+        return x + s.fc2(gelu(s.fc1(s.n2(x))))
 
 
-class Enc(nn.Module):
+class Encoder(nn.Module):
     def __init__(s):
-        super().__init__()
-        s.c1 = nn.Conv2d(1, C, 3, 2, 1); s.c2 = nn.Conv2d(C, C, 3, 2, 1); s.c3 = nn.Conv2d(C, C, 3, 2, 1)
-        s.conv_out = nn.Linear(C * 16, D, bias=False); s.layers = nn.ModuleList(Layer() for _ in range(L))
-        s.ln_post = SLN(D); s.p1 = nn.Linear(D, D); s.p2 = nn.Linear(D, OUT)
-        inv = torch.exp(-math.log(10000.0) / (D // 2 - 1) * torch.arange(D // 2).float()); t = torch.arange(TOK).float()[:, None] * inv[None]
-        s.register_buffer("pos", torch.cat([torch.sin(t), torch.cos(t)], 1))
+        super().__init__(); s.convs = nn.ModuleList(down(f"conv2d{i}") for i in (1, 2, 3)); s.conv_out = lin("conv_out")
+        s.layers = nn.ModuleList(Layer(i) for i in range(L)); s.ln_post = Norm("ln_post"); s.p1, s.p2 = lin("proj1"), lin("proj2")
+        t = torch.arange(TOK).float()[:, None] * torch.exp(-math.log(10000.0) / (D // 2 - 1) * torch.arange(D // 2).float())[None]
+        s.register_buffer("pos", torch.cat([t.sin(), t.cos()], 1).T.repeat(1, NCH).view(1, D, 1, T))     # restarts every block
 
-    def forward(s, mel, km):                  # mel [1,128,800], km [1,1,1,104]
-        x = mel.view(128, NCH, 100).permute(1, 0, 2).unsqueeze(1)   # 8 chunks of 1 s: [8,1,128,100]
-        x = F.gelu(s.c3(F.gelu(s.c2(F.gelu(s.c1(x))))))             # [8,C,16,13]
-        b, c, f, t = x.shape
-        x = s.conv_out(x.permute(0, 3, 1, 2).reshape(b, t, c * f)) + s.pos[None]
-        x = x.reshape(1, b * t, D)
+    def forward(s, mel, km):
+        x = mel.reshape(128, NCH, 100).permute(1, 0, 2).unsqueeze(1)                                      # [8, 1, 128, 100]
+        for c in s.convs: x = gelu(c(x))                                                                  # [8, C, 16, 13]
+        x = s.conv_out(x.reshape(NCH, -1, TOK).permute(1, 0, 2).reshape(1, -1, 1, T)) + s.pos
         for l in s.layers: x = l(x, km)
-        return s.p2(F.gelu(s.p1(s.ln_post(x))))
+        return s.p2(gelu(s.p1(s.ln_post(x)))).reshape(1, -1, T).transpose(1, 2)
 
 
-m = Enc().eval()
-sd = {"c1.weight": W["conv2d1.weight"].permute(0, 3, 1, 2), "c1.bias": W["conv2d1.bias"], "c2.weight": W["conv2d2.weight"].permute(0, 3, 1, 2), "c2.bias": W["conv2d2.bias"],
-      "c3.weight": W["conv2d3.weight"].permute(0, 3, 1, 2), "c3.bias": W["conv2d3.bias"], "conv_out.weight": W["conv_out.weight"],
-      "ln_post.weight": W["ln_post.weight"], "ln_post.bias": W["ln_post.bias"], "p1.weight": W["proj1.weight"], "p1.bias": W["proj1.bias"], "p2.weight": W["proj2.weight"], "p2.bias": W["proj2.bias"]}
-for i in range(L):
-    p = f"layers.{i}."; mp = {"ln1": "self_attn_layer_norm", "ln2": "final_layer_norm", "q": "self_attn.q_proj", "k": "self_attn.k_proj", "v": "self_attn.v_proj", "o": "self_attn.out_proj", "fc1": "fc1", "fc2": "fc2"}
-    for a, b in mp.items():
-        for t in ("weight", "bias"): sd[p + a + "." + t] = W[p + b + "." + t]
-sd["pos"] = m.pos; m.load_state_dict(sd, strict=True)
-mel = torch.from_numpy(np.load(sys.argv[3])).float() if len(sys.argv) > 3 else torch.randn(1, 128, 800) * 0.5
-KM = torch.zeros(1, 1, 1, 104)
-with torch.no_grad():
-    _G, g = "erf", _G; ref = m(mel, KM).numpy(); _G = g          # reference: the original erf GELU in fp32
-t0 = time.time()
-ml = ct.convert(torch.jit.trace(m, (mel, KM), check_trace=False),
-                inputs=[ct.TensorType("mel", shape=(1, 128, 800), dtype=np.float16), ct.TensorType("km", shape=(1, 1, 1, 104), dtype=np.float16)],
-                outputs=[ct.TensorType("emb", dtype=np.float16)], compute_precision=ct.precision.FLOAT16,
-                minimum_deployment_target=ct.target.macOS15, compute_units=ct.ComputeUnit.CPU_AND_NE)
-ml.save(out + ".mlpackage"); print(json.dumps({"saved": out + ".mlpackage", "gelu": _G, "convert_s": round(time.time() - t0, 1)}), flush=True)
-x = {"mel": np.ascontiguousarray(mel.numpy(), dtype=np.float16), "km": np.zeros((1, 1, 1, 104), np.float16)}
-res = {}
-for name, cu in [(n, c) for n, c in (("ane", ct.ComputeUnit.CPU_AND_NE), ("gpu", ct.ComputeUnit.CPU_AND_GPU), ("cpu", ct.ComputeUnit.CPU_ONLY)) if n in os.environ.get("CUS", "ane")]:
-    t0 = time.time(); mm = ct.models.MLModel(out + ".mlpackage", compute_units=cu); load = time.time() - t0
-    y = mm.predict(x)["emb"].astype(np.float32)
-    for _ in range(5): mm.predict(x)
-    ts = []
-    for _ in range(30):
-        t = time.perf_counter(); mm.predict(x); ts.append((time.perf_counter() - t) * 1000)
-    cos = float((y * ref).sum() / np.linalg.norm(y) / np.linalg.norm(ref)); rel = float(np.linalg.norm(y - ref) / np.linalg.norm(ref))
-    res[name] = {"load_s": round(load, 1), "p50_ms": round(float(np.median(ts)), 2), "cos_vs_fp32_erf": round(cos, 5), "rel_err": round(rel, 4)}
-    print(name, json.dumps(res[name]), flush=True)
-json.dump(res, open(out + ".json", "w"))
+torch.set_grad_enabled(False)
+import coreai_torch
+from coreai_opt.casting import cast_to_16_bit_precision
+mel = torch.from_numpy(np.load(sys.argv[3])).float().reshape(1, 128, 800) if len(sys.argv) > 3 else torch.randn(1, 128, 800) * 0.5
+km = torch.zeros(1, 1, 1, T); m = Encoder().eval()
+EXACT = True; ref = m(mel, km).numpy(); EXACT = False
+QUANT = os.environ.get("QUANT"); n_quant = 0
+if QUANT:
+    Z = np.load(QUANT); PART = {"q": "self_attn.q_proj", "k": "self_attn.k_proj", "v": "self_attn.v_proj", "o": "self_attn.out_proj",
+                                "fc1": "fc1", "fc2": "fc2"}
+    def target(n):       # name in the npz -> name in the checkpoint
+        n = n.removesuffix("_weight")
+        if re.fullmatch(r"c\d", n): return f"conv2d{n[1:]}.weight"
+        if re.fullmatch(r"p\d", n): return f"proj{n[1:]}.weight"
+        if n == "conv_out": return "conv_out.weight"
+        l, k = re.fullmatch(r"layers_(\d+)_(\w+)", n).groups(); return f"layers.{l}.{PART[k]}.weight"
+    for n in Z.files:
+        if n.endswith("|bits"): continue
+        t = target(n); w = torch.from_numpy(Z[n]).float()
+        if t.startswith("conv2d"): w = w.permute(0, 2, 3, 1).contiguous()
+        assert w.shape == W[t].shape, (t, w.shape, W[t].shape); W[t] = w; n_quant += 1
+    m = Encoder().eval()
+t0 = time.time(); ex = (mel.half(), km.half())
+ep = torch.export.export(m.half(), ex, strict=False).run_decompositions(coreai_torch.get_decomp_table()); cast_to_16_bit_precision(ep)
+cv = coreai_torch.TorchConverter(mode=coreai_torch.TorchConverter.Mode.RELEASE)
+cv.add_exported_program(ep, input_names=["mel", "km"], output_names=["emb"], entrypoint_name="main")
+prog = cv.to_coreai()
+if QUANT:                # every group of G rows already holds at most 2^bits values: store them without changing any
+    from coreai_opt.coreai_utils.common import CompressionGranularity as CG
+    from coreai_opt.coreai_utils.passes import weight_palettization as wp
+    compress, should, stored = wp._blockwise_compress, wp._should_compress_op, 0
+    for bits, G in ((4, 8), (6, 8), (8, 16)):
+        def pick(op, *a, **k):
+            if not should(op, *a, **k): return False
+            w = wp._get_constant_value_as_np_array(op)
+            return len(w) % G == 0 and all(len(np.unique(w[r:r + G])) <= 1 << bits for r in range(0, len(w), G))
+        def exact(data, mode, *a, **k):
+            global stored
+            r = compress(data, "UNIQUE", *a, **k); g = len(data) // G; lut = np.asarray(r.lut).reshape(g, -1)
+            i = np.asarray(r.indices).reshape(g, -1).astype(np.int64)
+            assert np.array_equal(np.take_along_axis(lut, i, 1).reshape(data.shape), data), "values changed"; stored += 1; return r
+        wp._should_compress_op, wp._blockwise_compress = pick, exact
+        # enable_fast_kmeans_mode (default True) rounds the weights to 4 decimals first
+        prog = wp.palettize_weights(prog, lut_dtype=None, n_bits=bits, granularity=CG.PER_GROUPED_CHANNEL, group_size=G,
+                                    weight_num_threshold=100000, enable_fast_kmeans_mode=False)
+    wp._should_compress_op, wp._blockwise_compress = should, compress; assert stored == n_quant, (stored, n_quant)
+prog.optimize(); shutil.rmtree(out, ignore_errors=True); out.parent.mkdir(parents=True, exist_ok=True); prog.save_asset(out)
+mb = sum(f.stat().st_size for f in out.rglob("*") if f.is_file()) / 1e6
+print(json.dumps({"saved": str(out), "mb": round(mb), "convert_s": round(time.time() - t0, 1)}), flush=True)
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from asr_ane import Encoder as AneEncoder
+t0 = time.time(); enc = AneEncoder(str(out)); load = time.time() - t0; x, k = ex[0].numpy(), ex[1].numpy()
+y = enc.run(x, k).astype(np.float32); ts = []
+for _ in range(35):
+    t = time.perf_counter(); enc.run(x, k); ts.append((time.perf_counter() - t) * 1000)
+print(json.dumps({"first_load_s": round(load, 1), "p50_ms": round(float(np.median(ts[5:])), 2),
+                  "rel_err_vs_fp32": round(float(np.linalg.norm(y - ref) / np.linalg.norm(ref)), 4)}), flush=True)

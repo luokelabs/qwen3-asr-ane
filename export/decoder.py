@@ -8,13 +8,13 @@ Each entry point reads the KV history (inputs k<i>/v<i>, (NKV, CAP, HD)) and ret
 Packages: chunk<c>.aimodel (layers c*LPC..; entries v1/v8/p64 = T rows per call, sharing weights) and head.aimodel
 (final norm + tied embedding head in HP=4 row parts, entries v1, v64). Also writes embed.f16 (raw fp16 table) and build.json.
 
-env (the released cai_q4m build: scripts/build.sh):
+env (the build in use, k8mx: scripts/build.sh):
   CAP=512       KV history rows                NCHUNK=4     chunks (4 x 7 layers; a ~1.1 GB program fails to load on the ANE)
   TS=64         decoder entries (rows/call)    HEAD_TS=1,64 head entries
   DS=128        down_proj input /DS, output *DS: int8 weights on the ANE overflow fp16 on Qwen3's large activations
   QUANT=lut4    lut4 (with QX) | int8c (per-channel int8) | none (fp16)
   QX=<file>     quant/quant4.py output: exact 4-bit LUT weights (16 values per group of QG rows)
-  QG=8          rows per LUT group in QX       KEEP8=<regex> matrices kept at per-channel int8, e.g. 'L[0-9]+\\.dn'
+  QG=8          rows per LUT group in QX       KEEP8=<regex> matrices kept at per-channel int8, e.g. 'L[0-9]+\\.(dn|k)'
   ONLY=0|1|..|head   build one package (to keep peak memory low)
 """
 import re, sys, os, json, time, shutil, gc
@@ -69,12 +69,13 @@ def lin(name, p): return QConv(name) if QW is not None and not (KEEP8 and KEEP8.
 
 
 def rms_hidden(x, w):     # over channels (dim 1); divide by max first so x*x stays in fp16 range
-    m = x.abs().amax(1, keepdim=True).clamp_min(1e-3); xs = x / m
+    # amax + 1e-3, not amax.clamp_min(1e-3): with the clamp the offline ANE compile (xcrun coreai-build) yields no ANE program
+    m = x.abs().amax(1, keepdim=True) + 1e-3; xs = x / m
     return xs * torch.rsqrt((xs * xs).mean(1, keepdim=True) + EPS / (m * m)) * w
 
 
 def rms_last(x, w):
-    m = x.abs().amax(-1, keepdim=True).clamp_min(1e-3); xs = x / m
+    m = x.abs().amax(-1, keepdim=True) + 1e-3; xs = x / m
     return xs * torch.rsqrt((xs * xs).mean(-1, keepdim=True) + EPS / (m * m)) * w
 
 

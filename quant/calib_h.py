@@ -1,8 +1,8 @@
 """Hessians H = X^T X / n of every decoder linear's input, for GPTQ (quant/quant4.py).
 
-    quant/calib_h.py <source model dir> <encoder .mlpackage/.mlmodelc> <calib dir> <out.pt>     env X0ONLY=1: only the prompts
+    quant/calib_h.py <source model dir> <encoder .aimodel> <calib dir> <out.pt>     env X0ONLY=1: only the prompts
 
-Teacher-forced ASR prompts: the real prompt with the encoder output of the calibration audio (Core ML on the ANE), the
+Teacher-forced ASR prompts: the real prompt with the encoder output of the calibration audio (Core AI on the ANE), the
 reference text and <|im_end|>. fp32 torch forward of the source 8-bit weights (dequantized), the same math as the export.
 Also saves the layer-0 inputs as <out>_x0.pt (quant/q4sim.py replays them).
 """
