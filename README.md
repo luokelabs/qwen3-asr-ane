@@ -8,6 +8,8 @@ the GPU at matched accuracy, uses 56–63% less energy and about 2.1 GB of memor
 > Research release from Luoke Labs: an experiment in running speech recognition end to end on the ANE. Not yet used in
 > our products; no support or update guarantees.
 
+Full write-up and results: [Running Qwen3-ASR-1.7B on the ANE in Macs and iPhones](https://luoke.ai/blog/qwen3-asr-ane-mac-iphone?utm_source=github&utm_medium=referral)
+
 [中文说明](README_zh.md) · Model weights: [Hugging Face](https://huggingface.co/luokelabs/Qwen3-ASR-1.7B-CoreAI-ANE) ·
 Write-up: [LN-0008](https://github.com/luokelabs/luoke-research/blob/main/articles/2026/12/LN-0008-qwen3-asr-ane-mac-iphone.en.md) ·
 Swift runtime for Mac and iPhone: [roundtable-demo](https://github.com/luokelabs/roundtable-demo) · Notes: [docs/](docs/)
