@@ -6,6 +6,8 @@ KV 缓存由主机管理；解码器权重 4 位，`k_proj` 和 `down_proj` 保�
 
 > 螺壳实验室的研究性发布：验证语音识别能否全程跑在 ANE 上，还没有用在螺壳产品里，不保证支持和更新。
 
+完整文章和数据：[在 Mac 和 iPhone 的 ANE 上运行 Qwen3-ASR-1.7B](https://luoke.ai/zh/blog/qwen3-asr-ane-mac-iphone?utm_source=github&utm_medium=referral)
+
 [English](README.md) · 模型权重：[Hugging Face](https://huggingface.co/luokelabs/Qwen3-ASR-1.7B-CoreAI-ANE) ·
 文章：[LN-0008](https://github.com/luokelabs/luoke-research/blob/main/articles/2026/12/LN-0008-qwen3-asr-ane-mac-iphone.zh.md) ·
 Mac 和 iPhone 的 Swift 实现：[roundtable-demo](https://github.com/luokelabs/roundtable-demo) · 工程笔记：[docs/](docs/)
