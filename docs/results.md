@@ -93,6 +93,19 @@ iOS does not let apps submit GPU work from the background, so the ANE is the onl
 with the screen locked. Power: Power Profiler battery drain converted at ~19 Wh, minus the idle baseline (±10–20% absolute,
 the ordering is reliable).
 
+## 13-inch iPad Air (M3)
+
+iPadOS 27.3, Swift runtime, 300 recordings, single-pass without drafts.
+
+| Metric | Result |
+|---|---:|
+| Transcription speed | 8.53× real time |
+| Median time to first token | 92 ms |
+| Median transcription latency | 579 ms |
+| Decode speed | 26.66 tokens/s |
+| Peak memory | 1.79 GiB |
+| Recognition accuracy | 95.37% |
+
 ## Caveats
 
 - One machine of each kind.
